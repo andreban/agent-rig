@@ -1183,7 +1183,7 @@ dependencies = [
 [[package]]
 name = "ollama-rs"
 version = "0.1.0"
-source = "git+https://github.com/andreban/ollama-rs#ca8d6bc74915f91566c50c964ec56393dfb26924"
+source = "git+https://github.com/andreban/ollama-rs#90a5965e78cc0738ab55d2cad304656260aff2b0"
 dependencies = [
  "async-stream",
  "futures-util",

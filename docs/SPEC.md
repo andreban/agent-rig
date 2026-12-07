@@ -467,7 +467,7 @@ Provider adapters wrap transport- and API-level failures into `Error::ProviderTr
 - Structured output: when `ModelRequest::output_schema` is set, the schema is passed to the Ollama `format` field (requires Ollama ≥ 0.5 and a model that supports structured output).
 - Implements `generate_stream` natively: emits `TextDelta` chunks as they arrive (no-tools path); emits `ToolCall` chunks from the single-shot response when tools are present (Ollama requires `stream(false)` for tool calls).
 - Ollama has no call ID; the adapter synthesizes a random `ToolCall::id` for every call (streaming and non-streaming). The ID is never sent back to Ollama.
-- Tool-result media is not supported yet (#90): a request containing it fails with `Error::Provider`.
+- Tool-result media: when a tool result carries [`Media`](crate::model::Media), validated images (`image/jpeg`, `image/png`, `image/gif`, `image/webp`) are sent in `images` on the `role: "tool"` message (raw base64 without a `data:` prefix); unsupported MIME types fail with `Error::Provider`. On the first request carrying tool-result media, the adapter queries `POST /api/show` and caches whether `"vision"` is present in `capabilities` on the `OllamaModel` instance, failing with `Error::Provider` when `"vision"` is absent or `capabilities` is omitted (transient `/api/show` errors are not cached).
 - Token usage: `prompt_eval_count` → `input_tokens`, `eval_count` → `output_tokens` (saturating `u64` → `u32` cast). The Ollama API reports these on the final chunk (`done: true`) only — non-final chunks carry no usage. When neither field is populated the adapter emits `token_usage: None` rather than an all-`None` [`TokenUsage`]. Ollama does not report cache, thinking, or tool-use prompt tokens.
 
 ### `DeepSeekModel` (`src/models/deepseek/mod.rs`)
@@ -578,6 +578,7 @@ examples/
     tool_result_image.rs  — image returned in a tool result, checked against the live API
   ollama/
     simple_agent.rs       — local Ollama assistant
+    tool_result_image.rs  — image returned in a tool result, checked against a local vision model
 tests/
   integration_gemini.rs   — live Gemini integration tests
   integration_ollama.rs   — live Ollama integration tests

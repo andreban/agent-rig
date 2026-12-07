@@ -4,8 +4,12 @@
 use super::*;
 use std::sync::Arc;
 
-use crate::model::{Media, Message, MessageList};
+use crate::model::{Media, Message, MessageList, ToolResultContent};
 use ollama_rs::types::chat::{Message as OllamaMessage, Role as OllamaRole};
+use wiremock::matchers::{body_partial_json, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+type TestResult<T = ()> = core::result::Result<T, Box<dyn std::error::Error>>;
 
 fn chat_response(prompt: Option<u64>, eval: Option<u64>) -> ChatResponse {
     ChatResponse {
@@ -16,6 +20,7 @@ fn chat_response(prompt: Option<u64>, eval: Option<u64>) -> ChatResponse {
             role: OllamaRole::Assistant,
             thinking: None,
             tool_calls: vec![],
+            images: vec![],
         },
         done: true,
         done_reason: None,
@@ -117,31 +122,378 @@ fn request_with_tool_result_media() -> ModelRequest {
     }
 }
 
-#[tokio::test]
-async fn generate_rejects_tool_result_media() {
-    let model = OllamaModel::new("http://localhost:11434", "llama3.2");
+fn request_with_tool_result_contents(contents: Vec<ToolResultContent>) -> ModelRequest {
+    let call = Arc::new(ToolCall::new(
+        "call-1".into(),
+        "inspect".into(),
+        serde_json::json!({}),
+    ));
+    ModelRequest {
+        messages: MessageList::from(vec![Message::tool_result(call, contents)]),
+        system: None,
+        output_schema: None,
+        tools: vec![],
+    }
+}
 
-    let result = model.generate(request_with_tool_result_media()).await;
+fn ndjson_chat_done_response(model: &str, content: &str) -> String {
+    let payload = serde_json::json!({
+        "model": model,
+        "created_at": "2026-06-02T00:00:00Z",
+        "message": {
+            "role": "assistant",
+            "content": content
+        },
+        "done": true
+    });
+    format!("{payload}\n")
+}
 
-    assert!(
-        matches!(&result, Err(Error::Provider(msg)) if msg == TOOL_RESULT_MEDIA_UNSUPPORTED),
-        "{result:?}"
+#[test]
+fn build_chat_request_maps_media_only_tool_result() -> TestResult {
+    let chat_req = build_chat_request("gemma4:e2b", None, None, request_with_tool_result_media())?;
+
+    let serialized = serde_json::to_value(&chat_req)?;
+    assert_eq!(
+        serialized["messages"],
+        serde_json::json!([
+            {
+                "role": "tool",
+                "content": "{}",
+                "images": ["aGVsbG8="]
+            }
+        ])
     );
+    Ok(())
+}
+
+#[test]
+fn build_chat_request_maps_mixed_json_and_media_for_supported_mimes() -> TestResult {
+    let request = request_with_tool_result_contents(vec![
+        ToolResultContent::Json(serde_json::json!({"status": "ok"})),
+        ToolResultContent::Media(Media::inline("image/jpeg", "jpeg_b64")),
+        ToolResultContent::Media(Media::inline("image/png", "png_b64")),
+        ToolResultContent::Media(Media::inline("image/gif", "gif_b64")),
+        ToolResultContent::Media(Media::inline("image/webp", "webp_b64")),
+    ]);
+
+    let chat_req = build_chat_request("gemma4:e2b", None, None, request)?;
+
+    let serialized = serde_json::to_value(&chat_req)?;
+    let tool_msg = &serialized["messages"][0];
+    assert_eq!(tool_msg["role"], "tool");
+    let content_str = tool_msg["content"]
+        .as_str()
+        .ok_or("expected string content")?;
+    let content_json: serde_json::Value = serde_json::from_str(content_str)?;
+    assert_eq!(content_json, serde_json::json!({"status": "ok"}));
+    assert_eq!(
+        tool_msg["images"],
+        serde_json::json!(["jpeg_b64", "png_b64", "gif_b64", "webp_b64"])
+    );
+    Ok(())
+}
+
+#[test]
+fn build_chat_request_omits_images_key_for_json_only_tool_result() -> TestResult {
+    let request = request_with_tool_result_contents(vec![ToolResultContent::Json(
+        serde_json::json!({"temperature": 22}),
+    )]);
+
+    let chat_req = build_chat_request("llama3.2", None, None, request)?;
+
+    let serialized = serde_json::to_value(&chat_req)?;
+    let tool_msg = serialized["messages"][0]
+        .as_object()
+        .ok_or("expected JSON object for tool message")?;
+    assert_eq!(tool_msg.get("role"), Some(&serde_json::json!("tool")));
+    assert!(!tool_msg.contains_key("images"));
+    Ok(())
+}
+
+#[test]
+fn build_chat_request_rejects_unsupported_tool_result_mime_types() {
+    for mime in ["application/pdf", "image/bmp"] {
+        let request = request_with_tool_result_contents(vec![ToolResultContent::Media(
+            Media::inline(mime, "ZGF0YQ=="),
+        )]);
+        let err = build_chat_request("gemma4:e2b", None, None, request).unwrap_err();
+        assert!(
+            matches!(&err, Error::Provider(msg) if msg.contains(mime)),
+            "expected Error::Provider naming {mime}, got {err:?}"
+        );
+    }
 }
 
 #[tokio::test]
-async fn generate_stream_rejects_tool_result_media() {
-    let model = OllamaModel::new("http://localhost:11434", "llama3.2");
-
-    let first = model
-        .generate_stream(request_with_tool_result_media())
-        .next()
+async fn vision_model_sends_tool_result_images_and_caches_show_check() -> TestResult {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/show"))
+        .and(body_partial_json(
+            serde_json::json!({ "name": "gemma4:e2b" }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "capabilities": ["completion", "tools", "vision"]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .and(body_partial_json(serde_json::json!({
+            "messages": [{
+                "role": "tool",
+                "content": "{}",
+                "images": ["aGVsbG8="]
+            }]
+        })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(ndjson_chat_done_response("gemma4:e2b", "blue")),
+        )
+        .expect(2)
+        .mount(&server)
         .await;
 
+    let model = OllamaModel::new(server.uri(), "gemma4:e2b");
+
+    let generated = model.generate(request_with_tool_result_media()).await?;
+    assert_eq!(generated.text.as_deref(), Some("blue"));
+
+    let mut streamed_text = String::new();
+    let mut stream = model.generate_stream(request_with_tool_result_media());
+    while let Some(chunk) = stream.next().await {
+        if let ModelStreamChunk::TextDelta(delta) = chunk? {
+            streamed_text.push_str(&delta);
+        }
+    }
+    assert_eq!(streamed_text, "blue");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn non_vision_model_fails_fast_and_caches_false() -> TestResult {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/show"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "capabilities": ["completion", "tools"]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let model = OllamaModel::new(server.uri(), "qwen3:8b");
+
+    let gen_err = model
+        .generate(request_with_tool_result_media())
+        .await
+        .unwrap_err();
     assert!(
-        matches!(&first, Some(Err(Error::Provider(msg))) if msg == TOOL_RESULT_MEDIA_UNSUPPORTED),
-        "{first:?}"
+        matches!(&gen_err, Error::Provider(msg) if msg.contains("qwen3:8b")),
+        "expected Error::Provider naming model, got {gen_err:?}"
     );
+
+    let stream_first = model
+        .generate_stream(request_with_tool_result_media())
+        .next()
+        .await
+        .ok_or("expected stream error item")?;
+    let stream_err = stream_first.unwrap_err();
+    assert!(
+        matches!(&stream_err, Error::Provider(msg) if msg.contains("qwen3:8b")),
+        "expected Error::Provider naming model, got {stream_err:?}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_capabilities_field_fails_fast_without_calling_chat() -> TestResult {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/show"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let model = OllamaModel::new(server.uri(), "legacy-model");
+
+    let err = model
+        .generate(request_with_tool_result_media())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Provider(msg) if msg.contains("legacy-model")),
+        "expected Error::Provider naming model, got {err:?}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn show_transient_and_client_errors_are_not_cached() -> TestResult {
+    // 503 transient failure is not cached and recovers on retry.
+    let recovery_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/show"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("overloaded"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&recovery_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/show"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "capabilities": ["completion", "tools", "vision"]
+        })))
+        .expect(1)
+        .mount(&recovery_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(ndjson_chat_done_response("gemma4:e2b", "recovered")),
+        )
+        .expect(1)
+        .mount(&recovery_server)
+        .await;
+
+    let recovering_model = OllamaModel::new(recovery_server.uri(), "gemma4:e2b");
+    let first_err = recovering_model
+        .generate(request_with_tool_result_media())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &first_err,
+            Error::ProviderTransient {
+                retry_after: None,
+                ..
+            }
+        ),
+        "expected ProviderTransient on 503, got {first_err:?}"
+    );
+    let recovered = recovering_model
+        .generate(request_with_tool_result_media())
+        .await?;
+    assert_eq!(recovered.text.as_deref(), Some("recovered"));
+
+    // 404 client error is also not cached and re-queries /api/show.
+    let not_found_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/show"))
+        .respond_with(ResponseTemplate::new(404).set_body_string("model not found"))
+        .expect(2)
+        .mount(&not_found_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&not_found_server)
+        .await;
+
+    let missing_model = OllamaModel::new(not_found_server.uri(), "missing-model");
+    for attempt in 0..2 {
+        let err = missing_model
+            .generate(request_with_tool_result_media())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Provider(_)),
+            "attempt {attempt}: expected Error::Provider on 404, got {err:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn non_media_request_skips_show_endpoint() -> TestResult {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/show"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(ndjson_chat_done_response("llama3.2", "ok")),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let model = OllamaModel::new(server.uri(), "llama3.2");
+    let json_only_request = || {
+        request_with_tool_result_contents(vec![ToolResultContent::Json(serde_json::json!({
+            "temperature": 22
+        }))])
+    };
+
+    let generated = model.generate(json_only_request()).await?;
+    assert_eq!(generated.text.as_deref(), Some("ok"));
+
+    let mut streamed_text = String::new();
+    let mut stream = model.generate_stream(json_only_request());
+    while let Some(chunk) = stream.next().await {
+        if let ModelStreamChunk::TextDelta(delta) = chunk? {
+            streamed_text.push_str(&delta);
+        }
+    }
+    assert_eq!(streamed_text, "ok");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_mime_type_fails_before_show_endpoint() -> TestResult {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/show"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let model = OllamaModel::new(server.uri(), "gemma4:e2b");
+    let request = request_with_tool_result_contents(vec![ToolResultContent::Media(Media::inline(
+        "application/pdf",
+        "JVBERi0=",
+    ))]);
+
+    let err = model.generate(request).await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Provider(msg) if msg.contains("application/pdf")),
+        "expected Error::Provider naming MIME type, got {err:?}"
+    );
+
+    Ok(())
 }
 
 fn ollama_tool_call(name: &str, index: usize) -> OllamaToolCall {
