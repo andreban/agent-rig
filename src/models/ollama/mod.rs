@@ -19,7 +19,9 @@ use ollama_rs::{
         Tool as OllamaTool, ToolCall as OllamaToolCall, ToolCallFunction, ToolType,
     },
     types::common::{Options, Stop},
+    types::show::ShowModelRequest,
 };
+use tokio::sync::OnceCell;
 
 /// Re-export of the underlying [`ollama_rs`] crate.
 pub use ollama_rs;
@@ -28,8 +30,8 @@ pub use ollama_rs::types::common::{Think, ThinkLevel};
 use crate::{
     error::Error,
     model::{
-        LlmModel, MessageContent, ModelRequest, ModelResponse, ModelStreamChunk, Role, TokenUsage,
-        ToolCall, tool_result_json,
+        LlmModel, Media, MessageContent, ModelRequest, ModelResponse, ModelStreamChunk, Role,
+        TokenUsage, ToolCall, ToolResultContent, tool_result_json,
     },
     models::synthesize_tool_call_id,
     tools::ToolDefinition,
@@ -60,6 +62,7 @@ pub struct OllamaModel {
     model: String,
     options: Option<Options>,
     think: Option<Think>,
+    vision_supported: OnceCell<bool>,
 }
 
 impl OllamaModel {
@@ -73,6 +76,7 @@ impl OllamaModel {
             model: model.into(),
             options: None,
             think: None,
+            vision_supported: OnceCell::new(),
         }
     }
 
@@ -100,6 +104,31 @@ impl OllamaModel {
     /// Returns the model identifier.
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    /// Ensures the configured model supports vision before sending tool-result images.
+    async fn ensure_vision_supported(&self) -> Result<(), Error> {
+        let supported = self
+            .vision_supported
+            .get_or_try_init(|| async {
+                let resp = self
+                    .client
+                    .show_model(ShowModelRequest::new(self.model.clone()))
+                    .await
+                    .map_err(provider_error)?;
+                Ok(resp
+                    .capabilities
+                    .as_deref()
+                    .is_some_and(|caps| caps.iter().any(|c| c == "vision")))
+            })
+            .await?;
+        if !*supported {
+            return Err(Error::Provider(format!(
+                "Ollama model '{}' does not support vision (image input in tool results)",
+                self.model
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -181,6 +210,7 @@ impl OllamaModelBuilder {
             model: self.model,
             options: Some(self.options.build()),
             think: self.think,
+            vision_supported: OnceCell::new(),
         }
     }
 }
@@ -244,6 +274,18 @@ fn saturating_u64_to_u32(v: u64) -> u32 {
     u32::try_from(v).unwrap_or(u32::MAX)
 }
 
+/// Validates a tool-result [`Media`] item and returns its raw base64 payload.
+fn validate_media_base64(media: &Media) -> Result<String, Error> {
+    match media {
+        Media::Inline { mime_type, data } => match mime_type.as_str() {
+            "image/jpeg" | "image/png" | "image/gif" | "image/webp" => Ok(data.clone()),
+            other => Err(Error::Provider(format!(
+                "Ollama adapter does not support tool-result media type: {other}"
+            ))),
+        },
+    }
+}
+
 /// Builds an Ollama [`ChatRequest`] from a [`ModelRequest`].
 fn build_chat_request(
     model: &str,
@@ -251,10 +293,6 @@ fn build_chat_request(
     think: Option<Think>,
     request: ModelRequest,
 ) -> Result<ChatRequest, Error> {
-    if request.has_tool_result_media() {
-        return Err(Error::Provider(TOOL_RESULT_MEDIA_UNSUPPORTED.into()));
-    }
-
     let mut messages: Vec<OllamaMessage> = Vec::new();
 
     if let Some(system) = request.system {
@@ -270,6 +308,7 @@ fn build_chat_request(
                     role: OllamaRole::Assistant,
                     thinking: None,
                     tool_calls: vec![],
+                    images: vec![],
                 },
             },
             MessageContent::ToolCalls(calls) => OllamaMessage {
@@ -287,10 +326,19 @@ fn build_chat_request(
                         },
                     })
                     .collect(),
+                images: vec![],
             },
             MessageContent::ToolResult { content, .. } => {
-                OllamaMessage::tool_response(&tool_result_json(content))
-                    .map_err(|e| Error::Provider(e.to_string()))?
+                let mut ollama_msg = OllamaMessage::tool_response(&tool_result_json(content))
+                    .map_err(|e| Error::Provider(e.to_string()))?;
+                ollama_msg.images = content
+                    .iter()
+                    .filter_map(|part| match part {
+                        ToolResultContent::Media(media) => Some(validate_media_base64(media)),
+                        ToolResultContent::Json(_) => None,
+                    })
+                    .collect::<Result<Vec<String>, Error>>()?;
+                ollama_msg
             }
         };
         messages.push(ollama_msg);
@@ -318,10 +366,6 @@ fn build_chat_request(
 
     Ok(builder.build())
 }
-
-/// Returned when a request contains tool-result media, which this adapter can't send yet.
-const TOOL_RESULT_MEDIA_UNSUPPORTED: &str =
-    "Ollama adapter does not support media in tool results yet";
 
 /// Converts an [`ollama_rs`] error into an [`Error::ProviderTransient`] if
 /// sending the request again may succeed, or an [`Error::Provider`] if not.
@@ -355,12 +399,16 @@ fn is_transient(error: &OllamaError) -> bool {
 #[async_trait]
 impl LlmModel for OllamaModel {
     async fn generate(&self, request: ModelRequest) -> Result<ModelResponse, Error> {
+        let has_tool_result_media = request.has_tool_result_media();
         let chat_request = build_chat_request(
             &self.model,
             self.options.clone(),
             self.think.clone(),
             request,
         )?;
+        if has_tool_result_media {
+            self.ensure_vision_supported().await?;
+        }
         let mut stream = self.client.chat(chat_request);
         let mut output = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
@@ -412,6 +460,7 @@ impl LlmModel for OllamaModel {
         request: ModelRequest,
     ) -> Pin<Box<dyn Stream<Item = Result<ModelStreamChunk, Error>> + Send + '_>> {
         Box::pin(async_stream::stream! {
+            let has_tool_result_media = request.has_tool_result_media();
             let chat_request = match build_chat_request(
                 &self.model, self.options.clone(), self.think.clone(), request) {
                     Ok(chat_request) => chat_request,
@@ -420,6 +469,12 @@ impl LlmModel for OllamaModel {
                         return;
                     }
                 };
+            if has_tool_result_media
+                && let Err(e) = self.ensure_vision_supported().await
+            {
+                yield Err(e);
+                return;
+            }
             let mut stream = self.client.chat(chat_request);
 
             while let Some(chunk) = stream.next().await {

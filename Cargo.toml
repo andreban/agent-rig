@@ -171,3 +171,8 @@ name = "ollama_simple_agent"
 path = "examples/ollama/simple_agent.rs"
 required-features = ["ollama"]
 
+[[example]]
+name = "ollama_tool_result_image"
+path = "examples/ollama/tool_result_image.rs"
+required-features = ["ollama"]
+

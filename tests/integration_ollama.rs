@@ -4,11 +4,18 @@
 use std::sync::Arc;
 
 use agent_rig::model::{
-    LlmModel, Message, MessageContent, MessageList, ModelRequest, ToolCall, ToolResultContent,
+    LlmModel, Media, Message, MessageContent, MessageList, ModelRequest, ToolCall,
+    ToolResultContent,
 };
 use agent_rig::runner::{AgentEvent, AgentRunner};
 use agent_rig::tools::{Tool, ToolDefinition, ToolRegistry, ToolResult};
-use agent_rig::{Agent, models::ollama::OllamaModel};
+use agent_rig::{
+    Agent,
+    models::ollama::{
+        OllamaModel,
+        ollama_rs::{OllamaClient, types::show::ShowModelRequest},
+    },
+};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use schemars::{JsonSchema, json_schema};
@@ -85,6 +92,21 @@ async fn ollama_available(url: &str) -> bool {
             })
         })
     })
+}
+
+/// Returns `true` when Ollama reports `"vision"` in `POST /api/show`
+/// `capabilities` for `model`.
+async fn ollama_supports_vision(url: &str, model: &str) -> bool {
+    let client = OllamaClient::new(url);
+    let Ok(resp) = client
+        .show_model(ShowModelRequest::new(model.to_string()))
+        .await
+    else {
+        return false;
+    };
+    resp.capabilities
+        .as_deref()
+        .is_some_and(|caps| caps.iter().any(|c| c == "vision"))
 }
 
 async fn collect_text(runner: AgentRunner, agent: Agent, prompt: &str) -> String {
@@ -366,4 +388,68 @@ async fn agent_run_with_generation_options() {
     let runner = AgentRunner::new(Arc::new(model));
     let output = collect_text(runner, agent, "What is 2 + 2?").await;
     assert!(!output.is_empty());
+}
+
+#[tokio::test]
+async fn agent_tool_returning_image_is_described_by_model() -> TestResult {
+    let url = ollama_url();
+    let model_name = ollama_model();
+    if !ollama_available(&url).await || !ollama_supports_vision(&url, &model_name).await {
+        return Ok(());
+    }
+
+    struct BlueSnapshotTool {
+        definition: ToolDefinition,
+    }
+
+    #[async_trait]
+    impl Tool for BlueSnapshotTool {
+        fn definition(&self) -> &ToolDefinition {
+            &self.definition
+        }
+
+        async fn call(&self, _tool_call: Arc<ToolCall>, _cancel: CancellationToken) -> ToolResult {
+            use base64::Engine;
+            use image::{ImageFormat, Rgb, RgbImage};
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            if let Err(err) = RgbImage::from_pixel(64, 64, Rgb([20, 40, 220]))
+                .write_to(&mut bytes, ImageFormat::Png)
+            {
+                return ToolResult::error(format!("failed to encode PNG: {err}"));
+            }
+            let png_b64 = base64::engine::general_purpose::STANDARD.encode(bytes.into_inner());
+            ToolResult::ok(Media::inline("image/png", png_b64))
+        }
+    }
+
+    let model = Arc::new(OllamaModel::new(&url, &model_name));
+    let registry = ToolRegistry::new().register(BlueSnapshotTool {
+        definition: ToolDefinition {
+            name: "take_snapshot".into(),
+            description: "Takes a snapshot with the camera and returns it as an image.".into(),
+            parameters: json_schema!({"type": "object", "properties": {}}),
+        },
+    });
+    let runner = AgentRunner::with_tools(model, registry.definitions());
+
+    let agent = Agent::builder()
+        .name("SnapshotInspector")
+        .instructions("Use the take_snapshot tool and report the colour shown in the image.")
+        .tool("take_snapshot")
+        .build();
+
+    let run = run_with_tools(
+        runner,
+        agent,
+        &registry,
+        "Take a snapshot with the camera and tell me, in one word, the colour it shows.",
+    )
+    .await?;
+
+    assert!(
+        run.text.to_lowercase().contains("blue"),
+        "expected model to identify the blue image, got: {}",
+        run.text
+    );
+    Ok(())
 }
